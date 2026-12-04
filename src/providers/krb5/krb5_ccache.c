@@ -33,6 +33,7 @@
 #endif
 
 #include "providers/krb5/krb5_ccache.h"
+#include "util/cred_switch.h"
 #include "util/sss_krb5.h"
 #include "util/util.h"
 
@@ -42,64 +43,52 @@
  * This is prepared (set) in `privileged_krb5_setup()`
  * if process has corresponding capabilities.
  */
-errno_t switch_to_user(void)
+static errno_t switch_credentials(enum sss_cred_switch_direction direction)
 {
-    int ret;
-    uid_t ruid, euid, suid;
-    gid_t rgid, egid, sgid;
+    struct sss_cred_switch_ctx ctx;
+    errno_t ret;
 
-    ret = getresuid(&ruid, &euid, &suid);
-    if (ret != 0) {
-        return errno;
+    ret = sss_cred_switch_begin(&ctx, sss_cred_switch_default_ops(), NULL,
+                                direction);
+    if (ret != EOK) {
+        return ret;
     }
 
-    ret = getresgid(&rgid, &egid, &sgid);
-    if (ret != 0) {
-        return errno;
+    ret = sss_cred_switch_run(&ctx);
+    if (ret != EOK) {
+        if (ctx.status == SSS_CRED_SWITCH_FATAL) {
+            DEBUG(SSSDBG_CRIT_FAILURE,
+                  "Credential switch failed and the original state could not "
+                  "be restored: [%d][%s]\n", ret, strerror(ret));
+        } else {
+            DEBUG(SSSDBG_CRIT_FAILURE,
+                  "Credential switch failed and was rolled back: [%d][%s]\n",
+                  ret, strerror(ret));
+        }
+        return ret;
     }
 
-    ret = setresuid(-1, ruid, -1);
-    if (ret != 0) {
-        return errno;
-    }
-
-    ret = setresgid(-1, rgid, -1);
-    if (ret != 0) {
-        setresuid(-1, suid, -1);
-        return errno;
+    ret = sss_cred_switch_commit(&ctx);
+    if (ret != EOK) {
+        if (ctx.status == SSS_CRED_SWITCH_FATAL) {
+            DEBUG(SSSDBG_CRIT_FAILURE,
+                  "Credential switch commit failed and the original state "
+                  "could not be restored: [%d][%s]\n",
+                  ret, strerror(ret));
+        } else {
+            DEBUG(SSSDBG_CRIT_FAILURE,
+                  "Failed to commit credential switch: [%d][%s]\n",
+                  ret, strerror(ret));
+        }
+        return ret;
     }
 
     return EOK;
 }
 
-static errno_t switch_to_service(void)
+errno_t switch_to_user(void)
 {
-    int ret;
-    uid_t ruid, euid, suid;
-    gid_t rgid, egid, sgid;
-
-    ret = getresuid(&ruid, &euid, &suid);
-    if (ret != 0) {
-        return errno;
-    }
-
-    ret = getresgid(&rgid, &egid, &sgid);
-    if (ret != 0) {
-        return errno;
-    }
-
-    ret = setresuid(-1, suid, -1);
-    if (ret != 0) {
-        return errno;
-    }
-
-    ret = setresgid(-1, sgid, -1);
-    if (ret != 0) {
-        setresuid(-1, ruid, -1);
-        return errno;
-    }
-
-    return EOK;
+    return switch_credentials(SSS_CRED_SWITCH_TO_USER);
 }
 
 struct sss_krb5_ccache {
@@ -315,12 +304,23 @@ errno_t sss_krb5_cc_verify_ccache(const char *ccname, const char *realm,
     krb5_creds cred = { 0 };
     krb5_error_code kerr;
     errno_t ret, switch_ret;
+    struct sss_cred_switch_ctx switch_ctx;
+    bool switch_active = false;
 
-    ret = switch_to_user();
+    ret = sss_cred_switch_begin(&switch_ctx, sss_cred_switch_default_ops(),
+                                NULL, SSS_CRED_SWITCH_TO_USER);
+    if (ret != EOK) {
+        DEBUG(SSSDBG_CRIT_FAILURE,
+              "Failed to start credential switch: %d\n", ret);
+        return ret;
+    }
+
+    ret = sss_cred_switch_run(&switch_ctx);
     if (ret != EOK) {
         DEBUG(SSSDBG_CRIT_FAILURE, "Failed to switch to user IDs: %d\n", ret);
         return ret;
     }
+    switch_active = true;
 
     /* First of all verify if the old ccache file/dir exists as we may be
      * trying to verify if an old ccache exists at all. If no file/dir
@@ -393,10 +393,13 @@ errno_t sss_krb5_cc_verify_ccache(const char *ccname, const char *realm,
     krb5_free_cred_contents(cc->context, &cred);
 
 done:
-    switch_ret = switch_to_service();
-    if (switch_ret != EOK) {
-        if (ret == EOK) ret = switch_ret;
-        DEBUG(SSSDBG_CRIT_FAILURE, "Failed to switch to service IDs: %d\n", ret);
+    if (switch_active) {
+        switch_ret = sss_cred_switch_rollback(&switch_ctx);
+        if (switch_ret != EOK) {
+            if (ret == EOK) ret = switch_ret;
+            DEBUG(SSSDBG_CRIT_FAILURE,
+                  "Failed to switch to service IDs: %d\n", switch_ret);
+        }
     }
     if (tgt_princ) krb5_free_principal(cc->context, tgt_princ);
     if (princ) krb5_free_principal(cc->context, princ);

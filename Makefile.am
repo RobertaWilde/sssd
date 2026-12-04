@@ -297,6 +297,7 @@ if HAVE_CMOCKA
         test_sysdb_utils \
         test_sysdb_domain_resolution_order \
         test_be_ptask \
+        test_cred_switch \
         test_copy_ccache \
         test_copy_keytab \
         test_child_common \
@@ -728,6 +729,7 @@ dist_noinst_HEADERS = \
     src/util/authtok-utils.h \
     src/util/util_sss_idmap.h \
     src/util/util_creds.h \
+    src/util/cred_switch.h \
     src/util/inotify.h \
     src/util/sss_iobuf.h \
     src/responder/kcm/secrets/secrets.h \
@@ -1281,6 +1283,7 @@ libsss_util_la_SOURCES = \
     src/util/string_utils.c \
     src/util/capabilities.c \
     src/util/util_watchdog.c \
+    src/util/cred_switch.c \
     src/util/sss_ptr_hash.c \
     src/util/files.c \
     src/util/sss_regexp.c \
@@ -3402,6 +3405,18 @@ test_copy_ccache_LDADD = \
     libsss_test_common.la \
     $(NULL)
 
+test_cred_switch_SOURCES = \
+    src/tests/cmocka/test_cred_switch.c \
+    src/util/cred_switch.c \
+    $(NULL)
+test_cred_switch_CFLAGS = \
+    $(AM_CFLAGS) \
+    $(CMOCKA_CFLAGS) \
+    $(NULL)
+test_cred_switch_LDADD = \
+    $(CMOCKA_LIBS) \
+    $(NULL)
+
 test_copy_keytab_SOURCES = \
     src/tests/cmocka/common_mock_krb5.c \
     src/tests/cmocka/test_copy_keytab.c \
@@ -4732,6 +4747,7 @@ krb5_child_SOURCES = \
     src/util/atomic_io.c \
     src/util/memory.c \
     src/util/memory_erase.c \
+    src/util/cred_switch.c \
     src/util/authtok.c \
     src/util/authtok-utils.c \
     src/util/util.c \

@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid68124",
+  "B": "/home/dev/feedback/uid68124",
+  "sha": "328b97060f6bbcc22df50181ca7caae33e18d434",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "SSSD",
+    "repo": "sssd",
+    "sha": "328b97060f6bbcc22df50181ca7caae33e18d434"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "sssd",
+    "cloneUrl": "https://github.com/RobertaWilde/sssd.git"
+  },
+  "at": "2026-12-04T21:41:09.219Z"
+}
