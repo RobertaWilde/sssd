@@ -29,6 +29,7 @@
 
 #include "util/sss_regexp.h"
 #include "util/sss_krb5.h"
+#include "util/group_switch.h"
 #include "providers/backend.h"
 #include "providers/krb5/krb5_common.h"
 #include "providers/krb5/krb5_ccache.h"
@@ -59,6 +60,7 @@ struct krb5child_req {
     char *upn;
     uid_t uid;
     gid_t gid;
+    struct sss_group_set groups;
     bool is_offline;
     struct fo_server *srv;
     struct fo_server *kpasswd_srv;

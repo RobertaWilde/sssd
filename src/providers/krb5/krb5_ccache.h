@@ -28,6 +28,8 @@
 
 #include "util/util.h"
 
+struct sss_group_set;
+
 struct tgt_times {
     time_t authtime;
     time_t starttime;
@@ -40,12 +42,13 @@ errno_t sss_krb5_check_ccache_princ(krb5_context kctx,
                                     krb5_principal user_princ);
 
 errno_t sss_krb5_cc_verify_ccache(const char *ccname, const char *realm,
-                                  const char *principal);
+                                  const char *principal,
+                                  const struct sss_group_set *target_groups);
 
 errno_t safe_remove_old_ccache_file(const char *old_ccache,
                                     const char *new_ccache);
 
-errno_t switch_to_user(void);
+errno_t switch_to_user(const struct sss_group_set *target_groups);
 
 /**
  * @brief Copy given ccache into a MEMORY ccache

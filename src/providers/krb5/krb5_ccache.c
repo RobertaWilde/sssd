@@ -33,6 +33,7 @@
 #endif
 
 #include "providers/krb5/krb5_ccache.h"
+#include "util/group_switch.h"
 #include "util/sss_krb5.h"
 #include "util/util.h"
 
@@ -42,7 +43,7 @@
  * This is prepared (set) in `privileged_krb5_setup()`
  * if process has corresponding capabilities.
  */
-errno_t switch_to_user(void)
+static errno_t switch_user_ids(void)
 {
     int ret;
     uid_t ruid, euid, suid;
@@ -72,7 +73,7 @@ errno_t switch_to_user(void)
     return EOK;
 }
 
-static errno_t switch_to_service(void)
+static errno_t switch_service_ids(void)
 {
     int ret;
     uid_t ruid, euid, suid;
@@ -99,6 +100,45 @@ static errno_t switch_to_service(void)
         return errno;
     }
 
+    return EOK;
+}
+
+errno_t switch_to_user(const struct sss_group_set *target_groups)
+{
+    struct sss_group_switch_ctx group_ctx;
+    errno_t ret;
+    errno_t rollback_ret;
+
+    ret = sss_group_switch_begin(&group_ctx, NULL, NULL,
+                                 target_groups == NULL ? NULL
+                                                       : target_groups->gids,
+                                 target_groups == NULL ? 0
+                                                       : target_groups->count);
+    if (ret != EOK) {
+        return ret;
+    }
+
+    ret = sss_group_switch_apply(&group_ctx);
+    if (ret != EOK) {
+        DEBUG(SSSDBG_CRIT_FAILURE,
+              "Failed to synchronize supplementary groups: [%d][%s], "
+              "fallback clear %s\n", ret, strerror(ret),
+              group_ctx.fallback_used ? "was used" : "was not used");
+        sss_group_switch_free(&group_ctx);
+        return ret;
+    }
+
+    ret = switch_user_ids();
+    if (ret != EOK) {
+        rollback_ret = sss_group_switch_rollback(&group_ctx);
+        sss_group_switch_free(&group_ctx);
+        if (rollback_ret != EOK) {
+            return ENOTRECOVERABLE;
+        }
+        return ret;
+    }
+
+    sss_group_switch_free(&group_ctx);
     return EOK;
 }
 
@@ -304,8 +344,10 @@ static errno_t sss_low_level_path_check(const char *ccname)
 }
 
 errno_t sss_krb5_cc_verify_ccache(const char *ccname, const char *realm,
-                                  const char *principal)
+                                  const char *principal,
+                                  const struct sss_group_set *target_groups)
 {
+    struct sss_group_switch_ctx group_ctx;
     struct sss_krb5_ccache *cc = NULL;
     TALLOC_CTX *tmp_ctx = NULL;
     krb5_principal tgt_princ = NULL;
@@ -314,13 +356,38 @@ errno_t sss_krb5_cc_verify_ccache(const char *ccname, const char *realm,
     krb5_creds mcred = { 0 };
     krb5_creds cred = { 0 };
     krb5_error_code kerr;
-    errno_t ret, switch_ret;
+    errno_t ret, switch_ret, group_ret;
+    bool group_applied = false;
+    bool switch_active = false;
 
-    ret = switch_to_user();
+    ret = sss_group_switch_begin(&group_ctx, NULL, NULL,
+                                 target_groups == NULL ? NULL
+                                                       : target_groups->gids,
+                                 target_groups == NULL ? 0
+                                                       : target_groups->count);
     if (ret != EOK) {
-        DEBUG(SSSDBG_CRIT_FAILURE, "Failed to switch to user IDs: %d\n", ret);
+        DEBUG(SSSDBG_CRIT_FAILURE,
+              "Failed to start supplementary group switch: %d\n", ret);
         return ret;
     }
+
+    ret = sss_group_switch_apply(&group_ctx);
+    if (ret != EOK) {
+        DEBUG(SSSDBG_CRIT_FAILURE,
+              "Failed to synchronize supplementary groups: [%d][%s], "
+              "fallback clear %s\n", ret, strerror(ret),
+              group_ctx.fallback_used ? "was used" : "was not used");
+        sss_group_switch_free(&group_ctx);
+        return ret;
+    }
+    group_applied = true;
+
+    ret = switch_user_ids();
+    if (ret != EOK) {
+        DEBUG(SSSDBG_CRIT_FAILURE, "Failed to switch to user IDs: %d\n", ret);
+        goto done;
+    }
+    switch_active = true;
 
     /* First of all verify if the old ccache file/dir exists as we may be
      * trying to verify if an old ccache exists at all. If no file/dir
@@ -393,10 +460,24 @@ errno_t sss_krb5_cc_verify_ccache(const char *ccname, const char *realm,
     krb5_free_cred_contents(cc->context, &cred);
 
 done:
-    switch_ret = switch_to_service();
-    if (switch_ret != EOK) {
-        if (ret == EOK) ret = switch_ret;
-        DEBUG(SSSDBG_CRIT_FAILURE, "Failed to switch to service IDs: %d\n", ret);
+    if (switch_active) {
+        switch_ret = switch_service_ids();
+        if (switch_ret != EOK) {
+            if (ret == EOK) ret = switch_ret;
+            DEBUG(SSSDBG_CRIT_FAILURE,
+                  "Failed to switch to service IDs: %d\n", switch_ret);
+        }
+    }
+
+    if (group_applied) {
+        group_ret = sss_group_switch_rollback(&group_ctx);
+        if (group_ret != EOK) {
+            ret = ENOTRECOVERABLE;
+            DEBUG(SSSDBG_CRIT_FAILURE,
+                  "Failed to restore supplementary groups: [%d][%s]\n",
+                  group_ret, strerror(group_ret));
+        }
+        sss_group_switch_free(&group_ctx);
     }
     if (tgt_princ) krb5_free_principal(cc->context, tgt_princ);
     if (princ) krb5_free_principal(cc->context, princ);

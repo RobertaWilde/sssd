@@ -147,9 +147,65 @@ static int krb5_cleanup(void *ptr)
 
     if (kr == NULL) return EOK;
 
+    sss_group_set_free(&kr->groups);
     memset(kr, 0, sizeof(struct krb5child_req));
 
     return EOK;
+}
+
+static errno_t get_user_group_set(TALLOC_CTX *mem_ctx,
+                                  struct sss_domain_info *domain,
+                                  const char *username,
+                                  gid_t primary_gid,
+                                  struct sss_group_set *groups)
+{
+    struct ldb_result *res;
+    uint64_t gid;
+    size_t i;
+    errno_t ret;
+
+    sss_group_set_init(groups);
+
+    if (primary_gid != 0) {
+        ret = sss_group_set_add(groups, primary_gid);
+        if (ret != EOK) {
+            goto done;
+        }
+    }
+
+    ret = sysdb_initgroups_with_views(mem_ctx, domain, username, &res);
+    if (ret != EOK) {
+        DEBUG(SSSDBG_OP_FAILURE,
+              "Unable to resolve groups for user [%s]: [%d][%s]\n",
+              username, ret, sss_strerror(ret));
+        ret = EOK;
+        goto normalize;
+    }
+
+    for (i = 1; i < res->count; i++) {
+        gid = sss_view_ldb_msg_find_attr_as_uint64(domain, res->msgs[i],
+                                                   SYSDB_GIDNUM, 0);
+        if (gid == 0 || gid > (uint64_t) ((gid_t) -1)) {
+            continue;
+        }
+
+        ret = sss_group_set_add(groups, (gid_t) gid);
+        if (ret != EOK) {
+            goto done;
+        }
+    }
+
+normalize:
+    ret = sss_group_set_normalize(groups, NULL);
+    if (ret != EOK) {
+        goto done;
+    }
+
+done:
+    if (ret != EOK) {
+        sss_group_set_free(groups);
+    }
+    return ret;
 }
 
 static errno_t
@@ -715,6 +771,15 @@ struct tevent_req *krb5_auth_send(TALLOC_CTX *mem_ctx,
             DEBUG(SSSDBG_CONF_SETTINGS,
                   "GID for user [%s] not known.\n", pd->user);
             ret = ENOENT;
+            goto done;
+        }
+
+        ret = get_user_group_set(state, state->domain, pd->user,
+                                 kr->gid, &kr->groups);
+        if (ret != EOK) {
+            DEBUG(SSSDBG_CRIT_FAILURE,
+                  "Unable to prepare supplementary groups for user [%s].\n",
+                  pd->user);
             goto done;
         }
 

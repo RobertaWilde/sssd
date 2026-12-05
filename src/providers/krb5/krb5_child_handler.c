@@ -118,7 +118,9 @@ static errno_t create_send_buffer(struct krb5child_req *kr,
     uint32_t send_pac;
     uint32_t use_enterprise_principal;
     uint32_t posix_domain = 0;
+    uint32_t group_count;
     size_t username_len = 0;
+    size_t i;
     errno_t ret;
 
     keytab = dp_opt_get_cstring(kr->krb5_ctx->opts, KRB5_KEYTAB);
@@ -163,7 +165,14 @@ static errno_t create_send_buffer(struct krb5child_req *kr,
         return ENOMEM;
     }
 
-    buf->size = 9*sizeof(uint32_t) + strlen(kr->upn);
+    if (kr->groups.count > UINT32_MAX) {
+        return EOVERFLOW;
+    }
+    group_count = (uint32_t) kr->groups.count;
+
+    buf->size = 9*sizeof(uint32_t) + strlen(kr->upn)
+                + sizeof(uint32_t)
+                + group_count * sizeof(uint32_t);
 
     if (kr->pd->cmd == SSS_PAM_AUTHENTICATE ||
         kr->pd->cmd == SSS_PAM_PREAUTH ||
@@ -208,6 +217,12 @@ static errno_t create_send_buffer(struct krb5child_req *kr,
 
     SAFEALIGN_SET_UINT32(&buf->data[rp], strlen(kr->upn), &rp);
     safealign_memcpy(&buf->data[rp], kr->upn, strlen(kr->upn), &rp);
+
+    SAFEALIGN_SET_UINT32(&buf->data[rp], group_count, &rp);
+    for (i = 0; i < kr->groups.count; i++) {
+        uint32_t gid = (uint32_t) kr->groups.gids[i];
+        SAFEALIGN_COPY_UINT32(&buf->data[rp], &gid, &rp);
+    }
 
     if (kr->pd->cmd == SSS_PAM_AUTHENTICATE ||
         kr->pd->cmd == SSS_PAM_PREAUTH ||

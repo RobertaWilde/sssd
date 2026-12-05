@@ -35,6 +35,7 @@
 
 #include "util/child_bootstrap.h"
 #include "util/util.h"
+#include "util/group_switch.h"
 #include "util/sss_krb5.h"
 #include "util/user_info_msg.h"
 #include "util/find_uid.h"
@@ -64,6 +65,8 @@ typedef krb5_error_code
                                krb5_deltat start_time,
                                const char *in_tkt_service,
                                krb5_get_init_creds_opt *k5_gic_options);
+
+#define K5C_IN_BUF_SIZE (1024 * 1024)
 
 enum k5c_fast_opt {
     K5C_FAST_NEVER,
@@ -113,6 +116,7 @@ struct krb5_req {
     const char *upn;
     uid_t uid;
     gid_t gid;
+    struct sss_group_set groups;
 
     char *old_ccname;
     bool old_cc_valid;
@@ -903,6 +907,10 @@ static errno_t krb5_req_update(struct krb5_req *dest, struct krb5_req *src)
     if (dest->uid != src->uid || dest->gid != src->gid) {
         return EINVAL;
     }
+
+    sss_group_set_free(&dest->groups);
+    dest->groups = src->groups;
+    sss_group_set_init(&src->groups);
 
     /* Update PAM data. */
     talloc_free(dest->pd);
@@ -2557,7 +2565,7 @@ static krb5_error_code get_and_save_tgt(struct krb5_req *kr,
     }
 
     /* Make sure ccache is created and written as the user */
-    kerr = switch_to_user();
+    kerr = switch_to_user(&kr->groups);
     if (kerr != EOK) {
         DEBUG(SSSDBG_CRIT_FAILURE, "Failed to switch to user IDs: %d\n", kerr);
         goto done;
@@ -3242,11 +3250,14 @@ static errno_t unpack_buffer(uint8_t *buf, size_t size,
                              struct krb5_req *kr, uint32_t *offline)
 {
     size_t p = 0;
+    size_t i;
     uint32_t len;
+    uint32_t group_count;
     uint32_t validate;
     uint32_t posix_domain;
     uint32_t send_pac;
     uint32_t use_enterprise_princ;
+    uint32_t gid;
     struct pam_data *pd;
     errno_t ret;
 
@@ -3279,11 +3290,35 @@ static errno_t unpack_buffer(uint8_t *buf, size_t size,
     if (kr->upn == NULL) return ENOMEM;
     p += len;
 
+    SAFEALIGN_COPY_UINT32_CHECK(&group_count, buf + p, size, &p);
+    if (group_count > (size - p) / sizeof(uint32_t)) {
+        return EINVAL;
+    }
+
+    sss_group_set_free(&kr->groups);
+    sss_group_set_init(&kr->groups);
+    ret = sss_group_set_reserve(&kr->groups, group_count);
+    if (ret != EOK) {
+        return ret;
+    }
+
+    for (i = 0; i < group_count; i++) {
+        SAFEALIGN_COPY_UINT32_CHECK(&gid, buf + p, size, &p);
+        kr->groups.gids[i] = (gid_t) gid;
+    }
+    kr->groups.count = group_count;
+    ret = sss_group_set_normalize(&kr->groups, NULL);
+    if (ret != EOK) {
+        sss_group_set_free(&kr->groups);
+        return ret;
+    }
+
     DEBUG(SSSDBG_CONF_SETTINGS,
-          "cmd [%d (%s)] uid [%llu] gid [%llu] validate [%s] "
+          "cmd [%d (%s)] uid [%llu] gid [%llu] groups [%zu] validate [%s] "
            "enterprise principal [%s] offline [%s] UPN [%s]\n",
            pd->cmd, krb5_child_command_to_str(pd->cmd),
            (unsigned long long) kr->uid, (unsigned long long) kr->gid,
+           kr->groups.count,
            kr->validate ? "true" : "false",
            kr->use_enterprise_princ ? "true" : "false",
            *offline ? "true" : "false", kr->upn ? kr->upn : "none");
@@ -3360,6 +3395,8 @@ static errno_t unpack_buffer(uint8_t *buf, size_t size,
 static int krb5_cleanup(struct krb5_req *kr)
 {
     if (kr == NULL) return EOK;
+
+    sss_group_set_free(&kr->groups);
 
     if (kr->options != NULL) {
         sss_krb5_get_init_creds_opt_free(kr->ctx, kr->options);
@@ -3725,13 +3762,12 @@ done:
 
 static errno_t k5c_recv_data(struct krb5_req *kr, int fd, uint32_t *offline)
 {
-    static const size_t IN_BUF_SIZE = 2048;
-    uint8_t buf[IN_BUF_SIZE];
+    uint8_t buf[K5C_IN_BUF_SIZE];
     ssize_t len;
     errno_t ret;
 
     errno = 0;
-    len = sss_atomic_read_safe_s(fd, buf, IN_BUF_SIZE, NULL);
+    len = sss_atomic_read_safe_s(fd, buf, K5C_IN_BUF_SIZE, NULL);
     if (len == -1) {
         ret = errno;
         ret = (ret == 0) ? EINVAL: ret;
@@ -3868,7 +3904,7 @@ static errno_t old_ccache_valid(struct krb5_req *kr, bool *_valid)
     valid = false;
 
     ret = sss_krb5_cc_verify_ccache(kr->old_ccname,
-                                    kr->realm, kr->upn);
+                                    kr->realm, kr->upn, &kr->groups);
     switch (ret) {
         case ERR_NOT_FOUND:
         case ENOENT:
@@ -4381,6 +4417,14 @@ int main(int argc, const char *argv[])
         }
     }
 
+    sss_log_process_caps("Running");
+
+    ret = k5c_setup(kr, offline);
+    if (ret != EOK) {
+        DEBUG(SSSDBG_CRIT_FAILURE, "k5c_setup failed.\n");
+        goto done;
+    }
+
     /* For PKINIT we might need access to the pcscd socket which by default
      * is only allowed for authenticated users. Since PKINIT is part of
      * the authentication and the user is not authenticated yet, we have
@@ -4395,7 +4439,7 @@ int main(int argc, const char *argv[])
      * ownership. */
     if (!IS_SC_AUTHTOK(kr->pd->authtok) || offline) {
         if (kr->krb5_child_has_setid_caps) {
-            ret = switch_to_user();
+            ret = switch_to_user(&kr->groups);
             if (ret != EOK) {
                 DEBUG(SSSDBG_CRIT_FAILURE, "Failed to switch to user IDs: %d\n", ret);
                 ret = EFAULT;
@@ -4404,15 +4448,7 @@ int main(int argc, const char *argv[])
         }
     }
 
-    sss_log_process_caps("Running");
-
     try_open_krb5_conf();
-
-    ret = k5c_setup(kr, offline);
-    if (ret != EOK) {
-        DEBUG(SSSDBG_CRIT_FAILURE, "k5c_setup failed.\n");
-        goto done;
-    }
 
     DEBUG(SSSDBG_TRACE_FUNC,
           "Will perform %s\n", krb5_child_command_to_str(kr->pd->cmd));
